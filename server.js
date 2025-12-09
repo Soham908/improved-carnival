@@ -30,7 +30,7 @@ const nexrenderRequest = async (path, options = {}) => {
       ...(options.headers || {}),
     },
   });
-  
+
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data?.error || data?.message || `Request failed: ${response.status}`);
@@ -41,11 +41,11 @@ const nexrenderRequest = async (path, options = {}) => {
 // Convert S3 URI to public HTTPS URL
 const convertS3UriToHttps = (s3Uri, region = 'ap-south-1') => {
   if (!s3Uri || !s3Uri.startsWith('s3://')) return s3Uri;
-  
+
   const parts = s3Uri.replace('s3://', '').split('/');
   const bucket = parts[0];
   const key = parts.slice(1).join('/');
-  
+
   return `https://${bucket}.s3.${region}.amazonaws.com/${key}`;
 };
 
@@ -54,28 +54,28 @@ const calculateMaturity = (premium, term) => {
   const horizon = 50;
   const NET = { r8: 0.0599227506, r4: 0.0253346954 };
   const FACTORS = { 15: 2.5, 20: 1.0, 27: 2.5 };
-  
+
   const withdrawals = {};
   for (const y in FACTORS) {
     withdrawals[y] = premium * FACTORS[y];
   }
-  
+
   const maturityFV = (rate) => {
     let v = 0;
-    
+
     // Premiums invested
     for (let y = 1; y <= term; y++) {
       v += premium * Math.pow(1 + rate, horizon - y);
     }
-    
+
     // Withdrawals deducted
     for (const y in withdrawals) {
       v -= withdrawals[y] * Math.pow(1 + rate, horizon - Number(y));
     }
-    
+
     return Math.round(v);
   };
-  
+
   return {
     premium,
     term,
@@ -88,7 +88,7 @@ const calculateMaturity = (premium, term) => {
 // Build nexrender job payload from form data
 const buildJobPayload = (formData) => {
   const { userName, amount, tenure, childName, clientAge } = formData;
-  
+
   const testUser = {
     parentName: userName,
     premiumAmount: amount,
@@ -97,14 +97,18 @@ const buildJobPayload = (formData) => {
     parentAge: parseInt(clientAge.toString()),
     childAge: 5
   };
-  
+
   const maturityAmounts = calculateMaturity(testUser.premiumAmount, testUser.termTenure);
-  
+
   return {
-    preview: false,
     template: {
       id: "01K38JV0SPGZJ8RH6RJ44Y57GW",
       composition: "MainComp"
+    },
+    settings: {
+      type: "video",
+      quality: "draft",
+      codec: "h264_vbr_1mbps"
     },
     fonts: [
       "Roboto_Condensed-Bold.ttf",
@@ -112,6 +116,14 @@ const buildJobPayload = (formData) => {
       "Roboto-Bold.ttf"
     ],
     assets: [
+      {
+        type: "function",
+        name: "nx:comp-duration-set",
+        params: {
+          composition: "MainComp",  // Match your template composition name
+          value: 45  // Test: Set to 30 seconds (change this to test)
+        }
+      },
       {
         type: "data",
         layerName: "AnnualPremiumAmount",
@@ -271,36 +283,113 @@ const buildJobPayload = (formData) => {
   };
 };
 
+
+const buildModularJob = (products) => {
+  const productCount = products.length;
+  const comp2Duration = 1 + (productCount * 3); // 3s base + 3s per product
+  const comp3StartTime = 5 + comp2Duration;     // Start after Comp_1 + Comp_2
+  const totalDuration = comp3StartTime + 5;     // + Comp_3 duration
+
+  return {
+    template: {
+      id: "01K76EAT5H58QP5SQHER4W2VDA",
+      composition: "AssemblerComp"
+    },
+    settings: {
+      type: "video",
+      quality: "draft",
+      codec: "h264_vbr_1mbps"
+    },
+    upload: {
+      provider: "s3",
+      prefix: "videos/",
+      params: {
+        endpoint: AWS_S3_CONFIG.endpoint,
+        region: AWS_S3_CONFIG.region,
+        bucket: AWS_S3_CONFIG.bucket,
+        acl: "public-read",
+        accessKeyId: AWS_S3_CONFIG.accessKeyId,
+        accessKeySecret: AWS_S3_CONFIG.accessKeySecret
+      }
+    },
+    assets: [
+      // 1. Set Comp_2's internal duration
+      {
+        type: "function",
+        name: "nx:layer-duration-set",
+        params: {
+          layerName: "Comp_2",
+          value: comp2Duration
+        }
+      },
+
+      // 2. Move Comp_3 LAYER to start at the right time
+      // {
+      //   type: "function",
+      //   name: "nx:layer-property-set", // TEST IF THIS EXISTS
+      //   params: {
+      //     composition: "AssemblerComp",
+      //     layerName: "Comp_3",
+      //     property: "inPoint",
+      //     value: comp3StartTime
+      //   }
+      // },
+
+      // 3. Set AssemblerComp total duration
+      {
+        type: "function",
+        name: "nx:comp-duration-set",
+        params: {
+          composition: "AssemblerComp",
+          value: totalDuration
+        }
+      },
+
+      {
+        "type": "function",
+        "name": "nx:layer-start-set",
+        "params": {
+          "layerName": "Comp_3",
+          "value": comp3StartTime
+        }
+      }
+
+    ]
+  };
+};
+
+
 // API Routes
 
 // Create render job
 app.post('/api/render/create', async (req, res) => {
   try {
     const { formData } = req.body;
-    
+
     if (!formData.userName || !formData.clientAge) {
-      return res.status(400).json({ 
-        error: 'Missing required fields: userName and clientAge are required' 
+      return res.status(400).json({
+        error: 'Missing required fields: userName and clientAge are required'
       });
     }
-    
-    const jobPayload = buildJobPayload(formData);
+
+    // const jobPayload = buildJobPayload(formData);
+    const jobPayload = buildModularJob([1]);
     const job = await nexrenderRequest('/jobs', {
       method: 'POST',
       body: JSON.stringify(jobPayload)
     });
-    
+
     res.json({
       jobId: job.id,
       status: job.status,
       message: 'Job created successfully'
     });
-    
+
   } catch (error) {
     console.error('Create job error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       error: 'Failed to create render job',
-      details: error.message 
+      details: error.message
     });
   }
 });
@@ -310,13 +399,13 @@ app.get('/api/render/status/:jobId', async (req, res) => {
   try {
     const { jobId } = req.params;
     const job = await nexrenderRequest(`/jobs/${jobId}`);
-    
+
     // Convert S3 URI to HTTPS URL if job is finished
     let videoUrl = job.outputUrl;
     if (job.status === 'finished' && videoUrl && videoUrl.startsWith('s3://')) {
       videoUrl = convertS3UriToHttps(videoUrl, AWS_S3_CONFIG.region);
     }
-    
+
     res.json({
       id: job.id,
       status: job.status,
@@ -326,20 +415,20 @@ app.get('/api/render/status/:jobId', async (req, res) => {
       finishedAt: job.stats?.finishedAt,
       error: job.stats?.error
     });
-    
+
   } catch (error) {
     console.error('Get job status error:', error);
-    res.status(500).json({ 
+    res.status(500).json({
       error: 'Failed to get job status',
-      details: error.message 
+      details: error.message
     });
   }
 });
 
 // Health check endpoint
 app.get('/api/health', (req, res) => {
-  res.json({ 
-    status: 'OK', 
+  res.json({
+    status: 'OK',
     timestamp: new Date().toISOString(),
     s3Configured: !!AWS_S3_CONFIG.bucket
   });
